@@ -232,6 +232,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Cron runs with a minimal environment; set `PATH` explicitly and keep the
+/// output so a failed sync leaves evidence instead of disappearing.
+const CRON_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const CRON_LOG: &str = "/var/log/ssh-key-sync-client.log";
+
+fn cron_entry(minute: u64, config_path: &Path) -> String {
+    format!(
+        "{minute} */2 * * * PATH={CRON_PATH} /usr/local/bin/ssh-key-sync-client --config {} sync >>{CRON_LOG} 2>&1",
+        config_path.display()
+    )
+}
+
 fn install_cron(config_path: &Path, dry_run: bool) -> Result<(), Box<dyn std::error::Error>> {
     let existing = ProcessCommand::new("crontab")
         .arg("-l")
@@ -241,10 +253,7 @@ fn install_cron(config_path: &Path, dry_run: bool) -> Result<(), Box<dyn std::er
         .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
         .unwrap_or_default();
     let minute = (unix_now() / 60) % 60;
-    let command = format!(
-        "{minute} */2 * * * /usr/local/bin/ssh-key-sync-client --config {} sync >/dev/null 2>&1",
-        config_path.display()
-    );
+    let command = cron_entry(minute, config_path);
     let mut lines = existing
         .lines()
         .filter(|line| !line.contains("ssh-key-sync-client"))
@@ -567,6 +576,57 @@ fn inspect_sshd() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Absolute locations to try for the sshd binary.
+const SSHD_CANDIDATES: &[&str] = &[
+    "/usr/sbin/sshd",
+    "/sbin/sshd",
+    "/usr/local/sbin/sshd",
+    "/usr/bin/sshd",
+];
+
+/// Resolve the sshd binary without depending on the caller's `PATH`.
+///
+/// Cron jobs on older systems run with a minimal `PATH` that can omit
+/// `/usr/sbin`, so a bare `sshd` spawn fails with `NotFound` even though sshd
+/// is installed and running. Prefer known absolute locations and fall back to
+/// a `PATH` lookup only when none exists.
+fn sshd_binary() -> PathBuf {
+    sshd_binary_from(SSHD_CANDIDATES)
+}
+
+fn sshd_binary_from(candidates: &[&str]) -> PathBuf {
+    for candidate in candidates {
+        if Path::new(candidate).is_file() {
+            return PathBuf::from(candidate);
+        }
+    }
+    PathBuf::from("sshd")
+}
+
+fn run_sshd(arguments: &[&str]) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    let binary = sshd_binary();
+    ProcessCommand::new(&binary)
+        .args(arguments)
+        .output()
+        .map_err(|error| {
+            format!(
+                "cannot run {} {}: {error}; is sshd installed and readable?",
+                binary.display(),
+                arguments.join(" ")
+            )
+            .into()
+        })
+}
+
+fn sshd_accepts_configuration() -> Result<bool, Box<dyn std::error::Error>> {
+    let binary = sshd_binary();
+    ProcessCommand::new(&binary)
+        .arg("-t")
+        .status()
+        .map(|status| status.success())
+        .map_err(|error| format!("cannot run {} -t: {error}", binary.display()).into())
+}
+
 fn effective_authorized_keys_file() -> Result<String, Box<dyn std::error::Error>> {
     let runtime_directory = sshd_runtime_directory(Path::new("/run"), Path::new("/var/run"));
     let runtime_directory = runtime_directory.as_path();
@@ -574,13 +634,11 @@ fn effective_authorized_keys_file() -> Result<String, Box<dyn std::error::Error>
         fs::create_dir(runtime_directory)?;
         fs::set_permissions(runtime_directory, fs::Permissions::from_mode(0o755))?;
     }
-    let contextual = ProcessCommand::new("sshd")
-        .args(["-T", "-C", "user=root,host=localhost,addr=127.0.0.1"])
-        .output()?;
+    let contextual = run_sshd(&["-T", "-C", "user=root,host=localhost,addr=127.0.0.1"])?;
     let output = if contextual.status.success() {
         contextual
     } else {
-        let fallback = ProcessCommand::new("sshd").arg("-T").output()?;
+        let fallback = run_sshd(&["-T"])?;
         if fallback.status.success() {
             fallback
         } else {
@@ -790,8 +848,8 @@ fn configure_sshd(
     }
     atomic_write(drop_in, desired.as_bytes())?;
 
-    let validation = ProcessCommand::new("sshd").arg("-t").status()?;
-    if !validation.success() {
+    let validation = sshd_accepts_configuration()?;
+    if !validation {
         restore_drop_in(drop_in, &backup, existing.as_deref())?;
         return Err("sshd rejected the new configuration; previous configuration restored".into());
     }
@@ -840,7 +898,7 @@ fn configure_main_sshd(
     let backup = path.with_extension("before-ssh-key-sync");
     fs::write(&backup, &original)?;
     atomic_write(path, updated.as_bytes())?;
-    if !ProcessCommand::new("sshd").arg("-t").status()?.success() {
+    if !sshd_accepts_configuration()? {
         atomic_write(path, original.as_bytes())?;
         return Err("sshd rejected the managed configuration; original restored".into());
     }
@@ -906,6 +964,8 @@ fn reload_sshd() -> Result<(), Box<dyn std::error::Error>> {
         ("systemctl", &["reload", "sshd.service"]),
         ("service", &["ssh", "reload"]),
         ("service", &["sshd", "reload"]),
+        ("/sbin/service", &["sshd", "reload"]),
+        ("/usr/sbin/service", &["sshd", "reload"]),
         ("/etc/init.d/ssh", &["reload"]),
         ("/etc/init.d/sshd", &["reload"]),
         ("/etc/init.d/ssh", &["restart"]),
@@ -1163,5 +1223,37 @@ authorizedkeysfile2 /etc/ssh/authorized_keys.d/root
             CLIENT_USER_AGENT,
             format!("ssh-key-sync-client/{}", env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[test]
+    fn sshd_binary_uses_an_absolute_candidate_before_path_lookup() {
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("sshd");
+        fs::write(&binary, b"").unwrap();
+        let candidate = binary.to_str().unwrap();
+        assert_eq!(
+            sshd_binary_from(&[candidate, "/nonexistent/sshd"]),
+            binary,
+            "the first existing absolute candidate wins"
+        );
+    }
+
+    #[test]
+    fn sshd_binary_falls_back_to_path_lookup_when_absent() {
+        assert_eq!(
+            sshd_binary_from(&["/nonexistent/sshd", "/also/missing/sshd"]),
+            PathBuf::from("sshd")
+        );
+    }
+
+    #[test]
+    fn cron_entry_sets_path_and_keeps_output() {
+        let entry = cron_entry(7, Path::new("/etc/ssh-key-sync/client.toml"));
+        assert!(
+            entry.contains("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        );
+        assert!(entry.contains("--config /etc/ssh-key-sync/client.toml sync"));
+        assert!(entry.contains(">>/var/log/ssh-key-sync-client.log 2>&1"));
+        assert!(!entry.contains(">/dev/null 2>&1"));
     }
 }

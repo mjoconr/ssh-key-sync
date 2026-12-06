@@ -162,6 +162,18 @@ runtime directory when a minimal or container system has not done so. Use
 `configure-sshd --apply` to preserve existing authorization files and add the
 managed path.
 
+Some builds accept only one path in `AuthorizedKeysFile` and take a second file
+from `AuthorizedKeysFile2`. On those, the client leaves `.ssh/authorized_keys`
+alone and puts the managed file in the second slot, so existing logins keep
+working. It detects the layout from `sshd -T`, validates with `sshd -t`, and
+restores the original configuration if the build rejects it.
+
+A sync fails before contacting the server when this host's clock is more than
+900 seconds from the server's, because the signed key set carries a 300-second
+window. The error names the measured difference; correct the clock with NTP and
+retry. A `stale` token with no log entry usually means the client never reached
+the network step.
+
 The managed file is written with mode `0644` by default so non-root admin
 accounts listed in `AuthorizedKeysFile` can read the public keys. Override it
 with `authorized_keys_mode = 0o600` for root-only files; group/other write

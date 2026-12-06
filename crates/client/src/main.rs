@@ -14,8 +14,9 @@ use clap::{Parser, Subcommand};
 use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 use ssh_key_sync_core::{
-    SignedEnvelope, load_verifying_key, new_nonce, new_token, parse_public_key, token_digest,
-    unix_now, verify_envelope, verify_release_manifest,
+    MAX_CLIENT_CLOCK_SKEW_SECONDS, SignedEnvelope, envelope_timestamps, load_verifying_key,
+    new_nonce, new_token, parse_public_key, token_digest, unix_now, verify_envelope,
+    verify_release_manifest,
 };
 use url::{Host, Url};
 
@@ -495,7 +496,10 @@ async fn sync(config_path: &Path, dry_run: bool) -> Result<(), Box<dyn std::erro
     }
     let envelope: SignedEnvelope = request.send().await?.error_for_status()?.json().await?;
     let verified_at = unix_now();
-    let payload = verify_envelope(&envelope, &verifying_key, &nonce, verified_at)?;
+    let payload = match verify_envelope(&envelope, &verifying_key, &nonce, verified_at) {
+        Ok(payload) => payload,
+        Err(error) => return Err(verification_failure(&error, &envelope, verified_at).into()),
+    };
     let clock_difference = payload.issued_at.abs_diff(verified_at);
     if clock_difference > CLOCK_WARNING_SECONDS {
         eprintln!(
@@ -539,6 +543,32 @@ async fn sync(config_path: &Path, dry_run: bool) -> Result<(), Box<dyn std::erro
     )?;
     println!("installed {}", config.authorized_keys_file.display());
     Ok(())
+}
+
+fn verification_failure(
+    error: &ssh_key_sync_core::Error,
+    envelope: &SignedEnvelope,
+    now: u64,
+) -> String {
+    if matches!(error, ssh_key_sync_core::Error::Expired) {
+        return window_failure_message(envelope_timestamps(envelope), now);
+    }
+    error.to_string()
+}
+
+fn window_failure_message(timestamps: Option<(u64, u64)>, now: u64) -> String {
+    let tolerance = MAX_CLIENT_CLOCK_SKEW_SECONDS;
+    match timestamps {
+        Some((issued_at, expires_at)) => {
+            let skew = issued_at.abs_diff(now).max(expires_at.abs_diff(now));
+            format!(
+                "server key set is outside the accepted time window: this host's clock differs from the server by about {skew}s (tolerance {tolerance}s); synchronise the clock with NTP and retry"
+            )
+        }
+        None => format!(
+            "server key set is outside the accepted time window; this host's clock may differ from the server by more than {tolerance}s; synchronise the clock with NTP and retry"
+        ),
+    }
 }
 
 fn install_file(path: &Path, content: &[u8], mode: u32) -> Result<(), Box<dyn std::error::Error>> {
@@ -628,6 +658,10 @@ fn sshd_accepts_configuration() -> Result<bool, Box<dyn std::error::Error>> {
 }
 
 fn effective_authorized_keys_file() -> Result<String, Box<dyn std::error::Error>> {
+    parse_authorized_keys_file(&sshd_effective_config()?)
+}
+
+fn sshd_effective_config() -> Result<String, Box<dyn std::error::Error>> {
     let runtime_directory = sshd_runtime_directory(Path::new("/run"), Path::new("/var/run"));
     let runtime_directory = runtime_directory.as_path();
     if !runtime_directory.exists() {
@@ -650,7 +684,53 @@ fn effective_authorized_keys_file() -> Result<String, Box<dyn std::error::Error>
             .into());
         }
     };
-    parse_authorized_keys_file(&String::from_utf8(output.stdout)?)
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// Report which of the two `AuthorizedKeysFile` slots a build exposes.
+///
+/// Some builds accept several paths in `AuthorizedKeysFile`; others accept one
+/// path there and take a second file from `AuthorizedKeysFile2`. Writing a
+/// multi-path line to the second kind is rejected by `sshd -t`.
+fn authorized_keys_slots(config: &str) -> (Option<String>, Option<String>) {
+    let mut primary = None;
+    let mut secondary = None;
+    for line in config.lines() {
+        let Some((directive, value)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match directive.to_ascii_lowercase().as_str() {
+            "authorizedkeysfile" if primary.is_none() => primary = Some(value.to_owned()),
+            "authorizedkeysfile2" if secondary.is_none() => secondary = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+    (primary, secondary)
+}
+
+fn authorized_keys_directives(
+    effective: &str,
+    primary: Option<&str>,
+    has_second_slot: bool,
+    managed: &str,
+) -> Vec<String> {
+    if has_second_slot {
+        let primary = primary.unwrap_or(".ssh/authorized_keys");
+        vec![
+            format!("AuthorizedKeysFile {primary}"),
+            format!("AuthorizedKeysFile2 {managed}"),
+        ]
+    } else {
+        let mut files = effective.split_whitespace().collect::<Vec<_>>();
+        if !files.contains(&managed) {
+            files.push(managed);
+        }
+        vec![format!("AuthorizedKeysFile {}", files.join(" "))]
+    }
 }
 
 fn sshd_runtime_directory(run: &Path, var_run: &Path) -> PathBuf {
@@ -818,21 +898,18 @@ fn configure_sshd(
         .authorized_keys_file
         .to_str()
         .ok_or("managed authorized_keys path is not UTF-8")?;
-    let current = effective_authorized_keys_file()?;
-    let mut files = current
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    if !files.iter().any(|file| file == managed) {
-        files.push(managed.to_owned());
-    }
-    let desired = format!("AuthorizedKeysFile {}\n", files.join(" "));
+    let sshd_config = sshd_effective_config()?;
+    let current = parse_authorized_keys_file(&sshd_config)?;
     if authorized_keys_path_is_effective(managed, &current) {
         println!("managed file is already effective: {managed}");
         return Ok(());
     }
+    let (primary, secondary) = authorized_keys_slots(&sshd_config);
+    let directives =
+        authorized_keys_directives(&current, primary.as_deref(), secondary.is_some(), managed);
+    let desired = directives.join("\n");
     println!("current:   {current}");
-    println!("proposed:  {}", files.join(" "));
+    println!("proposed:  {}", directives.join("; "));
     println!("drop-in:   {}", drop_in.display());
     if !apply {
         println!("dry run: use --apply to write and validate the configuration");
@@ -846,7 +923,7 @@ fn configure_sshd(
     if let Some(ref content) = existing {
         fs::write(&backup, content)?;
     }
-    atomic_write(drop_in, desired.as_bytes())?;
+    atomic_write(drop_in, format!("{desired}\n").as_bytes())?;
 
     let validation = sshd_accepts_configuration()?;
     if !validation {
@@ -857,7 +934,7 @@ fn configure_sshd(
     if !authorized_keys_path_is_effective(managed, &effective) {
         restore_drop_in(drop_in, &backup, existing.as_deref())?;
         println!("drop-in is not supported; updating /etc/ssh/sshd_config");
-        configure_main_sshd(&desired, managed, no_reload)?;
+        configure_main_sshd(&directives, managed, no_reload)?;
         return Ok(());
     }
     if !no_reload {
@@ -888,13 +965,13 @@ fn restore_drop_in(
 }
 
 fn configure_main_sshd(
-    directive: &str,
+    directives: &[String],
     managed: &str,
     no_reload: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let path = Path::new("/etc/ssh/sshd_config");
     let original = fs::read_to_string(path)?;
-    let updated = update_sshd_config(&original, directive);
+    let updated = update_sshd_config(&original, directives);
     let backup = path.with_extension("before-ssh-key-sync");
     fs::write(&backup, &original)?;
     atomic_write(path, updated.as_bytes())?;
@@ -917,42 +994,47 @@ fn configure_main_sshd(
     Ok(())
 }
 
-fn update_sshd_config(original: &str, directive: &str) -> String {
+fn update_sshd_config(original: &str, directives: &[String]) -> String {
     const BEGIN: &str = "# BEGIN ssh-key-sync";
     const END: &str = "# END ssh-key-sync";
+    let keywords = directives
+        .iter()
+        .filter_map(|directive| directive.split_whitespace().next())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>();
     let mut lines = Vec::new();
     let mut inside_block = false;
     for line in original.lines() {
-        if line.trim() == BEGIN {
+        let trimmed = line.trim();
+        if trimmed == BEGIN {
             inside_block = true;
             continue;
         }
-        if line.trim() == END {
+        if trimmed == END {
             inside_block = false;
             continue;
         }
-        if !inside_block {
-            lines.push(line.to_owned());
+        if inside_block {
+            continue;
         }
+        let keyword = trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !keyword.starts_with('#') && keywords.contains(&keyword) {
+            continue;
+        }
+        lines.push(line.to_owned());
     }
-    let block = [
-        BEGIN.to_owned(),
-        directive.trim().to_owned(),
-        END.to_owned(),
-    ];
+    let mut block = vec![BEGIN.to_owned()];
+    block.extend(directives.iter().cloned());
+    block.push(END.to_owned());
     let insert_at = lines
         .iter()
         .position(|line| line.trim_start().to_ascii_lowercase().starts_with("match "))
         .unwrap_or(lines.len());
-    let existing_directive = lines[..insert_at].iter().position(|line| {
-        let trimmed = line.trim_start().to_ascii_lowercase();
-        !trimmed.starts_with('#') && trimmed.split_whitespace().next() == Some("authorizedkeysfile")
-    });
-    if let Some(index) = existing_directive {
-        lines.splice(index..=index, block);
-    } else {
-        lines.splice(insert_at..insert_at, block);
-    }
+    lines.splice(insert_at..insert_at, block);
     let mut output = lines.join("\n");
     output.push('\n');
     output
@@ -1081,7 +1163,7 @@ auto_repair_sshd = false
         let original = "Port 22\nMatch User test\n  PasswordAuthentication no\n";
         let updated = update_sshd_config(
             original,
-            "AuthorizedKeysFile .ssh/authorized_keys /managed/root",
+            &["AuthorizedKeysFile .ssh/authorized_keys /managed/root".to_owned()],
         );
         assert!(updated.contains(
             "# BEGIN ssh-key-sync\nAuthorizedKeysFile .ssh/authorized_keys /managed/root"
@@ -1094,11 +1176,65 @@ auto_repair_sshd = false
         let original = "Port 22\nAuthorizedKeysFile\t.ssh/authorized_keys\n";
         let updated = update_sshd_config(
             original,
-            "AuthorizedKeysFile .ssh/authorized_keys /managed/root",
+            &["AuthorizedKeysFile .ssh/authorized_keys /managed/root".to_owned()],
         );
         assert!(updated.contains("AuthorizedKeysFile .ssh/authorized_keys /managed/root"));
         assert!(!updated.contains("AuthorizedKeysFile\t.ssh/authorized_keys"));
         assert_eq!(updated.matches("AuthorizedKeysFile").count(), 1);
+    }
+
+    #[test]
+    fn second_slot_builds_keep_the_primary_and_use_the_second_file() {
+        let directives = authorized_keys_directives(
+            ".ssh/authorized_keys .ssh/authorized_keys2",
+            Some(".ssh/authorized_keys"),
+            true,
+            "/etc/ssh/authorized_keys.d/root",
+        );
+        assert_eq!(
+            directives,
+            [
+                "AuthorizedKeysFile .ssh/authorized_keys",
+                "AuthorizedKeysFile2 /etc/ssh/authorized_keys.d/root"
+            ]
+        );
+    }
+
+    #[test]
+    fn single_slot_builds_get_one_multi_path_directive() {
+        let directives = authorized_keys_directives(
+            ".ssh/authorized_keys",
+            Some(".ssh/authorized_keys"),
+            false,
+            "/etc/ssh/authorized_keys.d/root",
+        );
+        assert_eq!(
+            directives,
+            ["AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized_keys.d/root"]
+        );
+    }
+
+    #[test]
+    fn second_slot_directive_replaces_the_existing_line() {
+        let original = "Port 22\nAuthorizedKeysFile2 .ssh/authorized_keys2\nMatch User test\n";
+        let directives = [
+            "AuthorizedKeysFile .ssh/authorized_keys".to_owned(),
+            "AuthorizedKeysFile2 /managed/root".to_owned(),
+        ];
+        let updated = update_sshd_config(original, &directives);
+        assert!(!updated.contains(".ssh/authorized_keys2"));
+        assert!(updated.contains("AuthorizedKeysFile2 /managed/root"));
+        assert_eq!(updated.matches("AuthorizedKeysFile2").count(), 1);
+        assert!(updated.find("ssh-key-sync").unwrap() < updated.find("Match User").unwrap());
+    }
+
+    #[test]
+    fn clock_window_failure_names_the_skew_and_ntp() {
+        let message = window_failure_message(Some((1_000, 1_200)), 2_400);
+        assert!(message.contains("1400s"), "{message}");
+        assert!(message.contains("NTP"), "{message}");
+        let unknown = window_failure_message(None, 2_400);
+        assert!(unknown.contains("NTP"), "{unknown}");
     }
 
     #[test]

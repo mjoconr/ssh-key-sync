@@ -32,7 +32,8 @@ pub const PROTOCOL_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_SYNC_INTERVAL_HOURS: u64 = 2;
 /// Default age after which a machine token is reported as stale.
 pub const DEFAULT_STALE_AFTER_HOURS: u64 = 48;
-const MAX_CLIENT_CLOCK_SKEW_SECONDS: u64 = 900;
+/// Largest clock difference tolerated between a client and the server.
+pub const MAX_CLIENT_CLOCK_SKEW_SECONDS: u64 = 900;
 const RELEASE_SIGNATURE_PREFIX: &str = "ssh-key-sync-release-v1:";
 const RELEASE_SIGNATURE_CONTEXT: &[u8] = b"ssh-key-sync-release-manifest-v1\0";
 
@@ -440,6 +441,17 @@ pub fn sign_payload(payload: &KeySetPayload, key: &SigningKey) -> Result<SignedE
         payload: URL_SAFE_NO_PAD.encode(bytes),
         signature: URL_SAFE_NO_PAD.encode(signature.to_bytes()),
     })
+}
+
+/// Read the payload timestamps from a signed envelope without verifying it.
+///
+/// The values are untrusted and are intended only for diagnostics, such as
+/// explaining a clock-window rejection in an error message.
+#[must_use]
+pub fn envelope_timestamps(envelope: &SignedEnvelope) -> Option<(u64, u64)> {
+    let bytes = URL_SAFE_NO_PAD.decode(&envelope.payload).ok()?;
+    let payload: KeySetPayload = serde_json::from_slice(&bytes).ok()?;
+    Some((payload.issued_at, payload.expires_at))
 }
 
 /// Verify a signed payload, nonce, time interval, and key fingerprints.

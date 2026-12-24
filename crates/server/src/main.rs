@@ -40,7 +40,7 @@ use tracing_subscriber::EnvFilter;
 mod config_edit;
 mod state;
 mod tui;
-use state::{CreateEnrollmentError, State};
+use state::{CreateEnrollmentError, State, TokenGroupChange};
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -226,6 +226,13 @@ enum TokenCommand {
     /// Hide a revoked token while preserving its audit record.
     Hide {
         token_id: String,
+        #[arg(long, default_value = "/etc/ssh-key-sync/server.toml")]
+        config: PathBuf,
+    },
+    /// Move an active token to another group; takes effect at the next sync.
+    SetGroup {
+        token_id: String,
+        group: String,
         #[arg(long, default_value = "/etc/ssh-key-sync/server.toml")]
         config: PathBuf,
     },
@@ -614,6 +621,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("hid {token_id}");
                 } else {
                     return Err("token is missing, active, or already hidden".into());
+                }
+            }
+            TokenCommand::SetGroup {
+                token_id,
+                group,
+                config,
+            } => {
+                let config = Config::load(config)?;
+                if !config.groups.contains_key(&group) {
+                    return Err(format!("unknown group {group}").into());
+                }
+                match open_state(&config)?.set_token_group(&token_id, &group)? {
+                    TokenGroupChange::Changed(previous) => {
+                        println!("moved {token_id} from {previous} to {group}");
+                    }
+                    TokenGroupChange::Unchanged => {
+                        println!("{token_id} is already in {group}");
+                    }
+                    TokenGroupChange::Unavailable => {
+                        return Err("token is missing, revoked, hidden, or expired".into());
+                    }
                 }
             }
         },
@@ -1359,6 +1387,28 @@ mod tests {
         assert!(
             Cli::try_parse_from(["ssh-key-sync-server", "group", "set-legacy", "oeg"]).is_err()
         );
+    }
+
+    #[test]
+    fn token_set_group_parses_token_and_group() {
+        let cli = Cli::try_parse_from([
+            "ssh-key-sync-server",
+            "token",
+            "set-group",
+            "machine-abc",
+            "SamplingLines",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Token {
+                command: TokenCommand::SetGroup {
+                    ref token_id,
+                    ref group,
+                    ..
+                }
+            } if token_id == "machine-abc" && group == "SamplingLines"
+        ));
     }
 
     #[test]

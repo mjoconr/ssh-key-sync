@@ -27,7 +27,7 @@ use ssh_key_sync_core::{
 
 use crate::{
     config_edit, open_state, sanitize_metadata,
-    state::{Enrollment, State, TokenRecord},
+    state::{Enrollment, State, TokenGroupChange, TokenRecord},
 };
 
 #[derive(Clone, Copy)]
@@ -208,6 +208,9 @@ enum Overlay {
     ConfirmHideEnrollment(String),
     ConfirmRetire(String),
     ConfirmHideToken(String),
+    ChangeTokenGroup {
+        token_id: String,
+    },
     HostInput {
         value: String,
         replacement_for: Option<String>,
@@ -471,6 +474,36 @@ fn handle_key(app: &mut App, code: KeyCode) -> Result<bool, Box<dyn std::error::
             KeyCode::Char('n' | 'N') | KeyCode::Esc => app.overlay = Overlay::None,
             _ => {}
         },
+        Overlay::ChangeTokenGroup { token_id } => {
+            let groups = app.config.groups.keys().cloned().collect::<Vec<_>>();
+            match code {
+                KeyCode::Esc => app.overlay = Overlay::None,
+                KeyCode::Up => app.group_index = app.group_index.saturating_sub(1),
+                KeyCode::Down => {
+                    app.group_index = (app.group_index + 1).min(groups.len().saturating_sub(1));
+                }
+                KeyCode::Enter => {
+                    if let Some(group) = groups.get(app.group_index) {
+                        match app.state.set_token_group(&token_id, group)? {
+                            TokenGroupChange::Changed(previous) => {
+                                app.message = format!(
+                                    "moved {token_id} from {previous} to {group}; next sync applies it"
+                                );
+                            }
+                            TokenGroupChange::Unchanged => {
+                                app.message = format!("{token_id} is already in {group}");
+                            }
+                            TokenGroupChange::Unavailable => {
+                                app.message =
+                                    "token is missing, revoked, hidden, or expired".into();
+                            }
+                        }
+                    }
+                    app.overlay = Overlay::None;
+                }
+                _ => {}
+            }
+        }
         Overlay::HostInput {
             mut value,
             replacement_for,
@@ -1216,14 +1249,32 @@ impl App {
     }
 
     fn assign_selected(&mut self) {
-        if matches!(self.tab, Tab::Keys) {
-            if let Some(key) = self.selected_key() {
-                self.group_index = 0;
-                self.overlay = Overlay::AssignKey {
-                    owner: key.owner,
-                    group_index: 0,
-                };
+        match self.tab {
+            Tab::Keys => {
+                if let Some(key) = self.selected_key() {
+                    self.group_index = 0;
+                    self.overlay = Overlay::AssignKey {
+                        owner: key.owner,
+                        group_index: 0,
+                    };
+                }
             }
+            Tab::Tokens => {
+                if let Some(token) = self.selected_token() {
+                    if token.revoked_at.is_some() {
+                        self.message = "revoked tokens cannot change group".into();
+                    } else {
+                        self.group_index = self
+                            .config
+                            .groups
+                            .keys()
+                            .position(|name| *name == token.group)
+                            .unwrap_or(0);
+                        self.overlay = Overlay::ChangeTokenGroup { token_id: token.id };
+                    }
+                }
+            }
+            Tab::Enrollments | Tab::Groups => {}
         }
     }
 
@@ -1427,6 +1478,14 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         Overlay::ConfirmHideToken(id) => {
             draw_confirmation(frame, &format!("Hide revoked token {id}? [y/n]"));
         }
+        Overlay::ChangeTokenGroup { token_id } => draw_group_picker(
+            frame,
+            app,
+            &format!(
+                " Move {} to group: Enter select, Esc cancel ",
+                sanitize_metadata(token_id, 36)
+            ),
+        ),
         Overlay::HostInput {
             value,
             replacement_for,

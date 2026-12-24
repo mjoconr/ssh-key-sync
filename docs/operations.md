@@ -379,7 +379,7 @@ hidden.
 | `D` | Deny a pending enrollment |
 | `R` | Revoke a selected token |
 | `C` | Manage CIDRs for a selected group |
-| `G` | Toggle a selected key owner's group assignments |
+| `G` | Toggle a key owner's group assignments on the Keys tab; move a token to another group on the Tokens tab |
 | `L` | Enable or disable legacy XML-RPC for a selected group |
 | `P` | Start the guided hostname-replacement flow |
 | `V` | Show the selected enrollment or token audit trail |
@@ -614,6 +614,19 @@ Revoked tokens can be hidden:
 ```sh
 ssh-key-sync-server token hide TOKEN_ID
 ```
+
+Move an active token to a different group:
+
+```sh
+ssh-key-sync-server token set-group TOKEN_ID GROUP_NAME
+```
+
+The group must already exist. The command updates the approved enrollment
+record too, so the TUI shows one group for the host, and writes a `token.group`
+audit entry with the previous and new group. Only active tokens can move; a
+revoked, hidden, or expired token is refused. The host keeps its old keys until
+its next sync, which fetches the new group's key set. In the TUI, select the
+token on the Tokens tab and press `G` to pick the group.
 
 Revocation prevents that machine from fetching its group again. It does not
 remove keys already present locally. To remove access immediately, also remove

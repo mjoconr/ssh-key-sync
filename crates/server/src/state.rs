@@ -61,6 +61,16 @@ pub(crate) struct TokenRecord {
     pub last_client_version: Option<String>,
 }
 
+/// Result of moving a token to another group.
+pub(crate) enum TokenGroupChange {
+    /// Group changed; carries the previous group.
+    Changed(String),
+    /// Token was already in the requested group.
+    Unchanged,
+    /// Token is missing, revoked, hidden, or expired.
+    Unavailable,
+}
+
 /// Operator-facing check-in state for a machine token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TokenCheckIn {
@@ -440,6 +450,49 @@ impl State {
             Self::audit_locked(&db, "token.revoke", id, "revoked")?;
         }
         Ok(changed > 0)
+    }
+
+    /// Move an active token to another group.
+    ///
+    /// The approved enrolment record is updated with the token so the TUI
+    /// shows one group for the host. Revoked, hidden, and expired tokens are
+    /// refused; the caller has already checked that `group` exists.
+    pub(crate) fn set_token_group(
+        &self,
+        id: &str,
+        group: &str,
+    ) -> rusqlite::Result<TokenGroupChange> {
+        let now = unix_now();
+        let mut db = self.db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let tx = db.transaction()?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT group_name FROM machine_tokens
+                 WHERE id=?1 AND revoked_at IS NULL AND hidden_at IS NULL
+                   AND (expires_at IS NULL OR expires_at>?2)",
+                params![id, now as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Ok(TokenGroupChange::Unavailable);
+        };
+        if current == group {
+            return Ok(TokenGroupChange::Unchanged);
+        }
+        tx.execute(
+            "UPDATE machine_tokens SET group_name=?1 WHERE id=?2",
+            params![group, id],
+        )?;
+        if let Some(enrollment_id) = id.strip_prefix("machine-") {
+            tx.execute(
+                "UPDATE enrollments SET group_name=?1 WHERE id=?2 AND status='approved'",
+                params![group, enrollment_id],
+            )?;
+        }
+        Self::audit_locked(&tx, "token.group", id, &format!("{current} -> {group}"))?;
+        tx.commit()?;
+        Ok(TokenGroupChange::Changed(current))
     }
 
     pub(crate) fn hide_token(&self, id: &str) -> rusqlite::Result<bool> {
@@ -886,6 +939,56 @@ mod tests {
         assert_eq!(records[0].action, "enrollment.approve");
         assert_eq!(records[1].action, "enrollment.request");
         assert_eq!(state.list_audit(None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn token_group_change_moves_token_and_enrollment_and_audits() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = State::open(dir.path().join("state.db")).unwrap();
+        let (id, _, _) = state
+            .create_enrollment(
+                "panel",
+                "panel",
+                &[],
+                "192.0.2.10",
+                &token_digest("secret"),
+                &token_digest("token"),
+            )
+            .unwrap();
+        assert!(state.approve(&id, "wooltech", None).unwrap());
+        let token_id = format!("machine-{id}");
+        assert!(matches!(
+            state.set_token_group(&token_id, "SamplingLines").unwrap(),
+            TokenGroupChange::Changed(ref previous) if previous == "wooltech"
+        ));
+        assert_eq!(state.list_tokens().unwrap()[0].group, "SamplingLines");
+        assert_eq!(
+            state
+                .enrollment_by_id(&id)
+                .unwrap()
+                .and_then(|enrollment| enrollment.group)
+                .as_deref(),
+            Some("SamplingLines")
+        );
+        let audit = state.list_audit(Some(&token_id)).unwrap();
+        assert_eq!(audit[0].action, "token.group");
+        assert_eq!(audit[0].details, "wooltech -> SamplingLines");
+
+        assert!(matches!(
+            state.set_token_group(&token_id, "SamplingLines").unwrap(),
+            TokenGroupChange::Unchanged
+        ));
+        assert!(state.revoke_token(&token_id).unwrap());
+        assert!(matches!(
+            state.set_token_group(&token_id, "wooltech").unwrap(),
+            TokenGroupChange::Unavailable
+        ));
+        assert!(matches!(
+            state
+                .set_token_group("machine-missing", "wooltech")
+                .unwrap(),
+            TokenGroupChange::Unavailable
+        ));
     }
 
     #[test]

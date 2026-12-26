@@ -27,6 +27,11 @@ jobs:
           bash -n scripts/build-musl.sh
           bash -n scripts/clean-local-cache.sh
           bash -n scripts/sign-release.sh
+          bash -n scripts/main-guard.sh
+          bash -n scripts/tests/main_guard_test.sh
+
+      - name: Test main-only guard
+        run: bash scripts/tests/main_guard_test.sh
 
       - name: Check workspace
         run: cargo check --workspace --locked

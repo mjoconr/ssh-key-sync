@@ -30,6 +30,21 @@ fi
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
+
+# FD-95: sign and publish only from a clean checkout on origin/main, and only a
+# tag whose commit is on origin/main. The signer binary is built from the
+# working tree, so both checks matter.
+if ! git rev-parse --verify --quiet "$tag^{commit}" >/dev/null; then
+    git fetch --quiet origin "refs/tags/$tag:refs/tags/$tag" || {
+        echo "Tag $tag does not exist locally or on origin" >&2
+        exit 1
+    }
+fi
+# shellcheck source=scripts/main-guard.sh
+source "$repo_root/scripts/main-guard.sh"
+guard_on_main "$repo_root"
+guard_on_main "$repo_root" "$tag^{commit}"
+
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 

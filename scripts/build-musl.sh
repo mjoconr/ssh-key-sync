@@ -5,6 +5,11 @@ set -euo pipefail
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
+# FD-95: only a clean commit already on origin/main may be built.
+# shellcheck source=scripts/main-guard.sh
+source "$repo_root/scripts/main-guard.sh"
+guard_on_main "$repo_root"
+
 target_arch="${TARGET_ARCH:-x86_64}"
 case "$target_arch" in
     x86_64) docker_platform="linux/amd64" ;;

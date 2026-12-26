@@ -190,6 +190,30 @@ The tag workflow builds i686, x86-64, and ARM64 and creates a draft release.
 offline key, checks its own signature, uploads `SHA256SUMS.sig`, and publishes
 the release as latest.
 
+### Main-only guard (FD-95)
+
+A build or publish path refuses a commit that is not on `origin/main`:
+
+- `scripts/build-musl.sh` guards the checkout: clean, and `HEAD` an ancestor of
+  `origin/main`.
+- `scripts/sign-release.sh` guards both the checkout (the signer binary is built
+  from the working tree) and the tag's commit.
+- The release workflow validates that the tag commit is on `main` before it
+  builds, and checks out full history so the build guard can prove ancestry.
+
+The guard is `scripts/main-guard.sh`, reusing the shared
+`agent-comms/scripts/main_guard.py` with an identical vendored copy at
+`scripts/main_guard.py` for CI. It fetches `origin main` explicitly, then runs
+`git merge-base --is-ancestor`. `scripts/tests/main_guard_test.sh` proves that an
+unmerged commit, unmerged tag, dirty checkout and unknown ref are refused.
+
+Not guarded on purpose: `scripts/docker-test.sh` and `.github/workflows/ci.yml`
+build and test unmerged pull-request commits by design and publish nothing.
+`install.sh`, `install-server.sh` and the update timers install signed releases
+only; a host has no git checkout to check ancestry against, so the guard lives
+in the tag and signing paths above. A hotfix goes through `main` first; rolling
+back means installing a previously published release.
+
 ## Key Rotation
 
 1. Generate a new pair such as `.local/release-v2`.
